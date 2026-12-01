@@ -206,7 +206,8 @@
       "match": {},
       "measured": "Not measured on Leonida: no game run on any card yet, only unit tests. A view without a length (a root view, how the title binds each mesh's vertex block) gets a window of its 4 MiB cell and 2 MiB of the next, instead of ending with the cell: a block that began near the cell's end read zeros past it, so vehicle bodies had panels missing or drawn as slabs across the body. Opt-in because every such window grows by half, which may cost memory and copies. Ported from VIctory-NVIDIA 906f6565, where it is on by default.",
       "env": { "LEONIDA_WINDOW_REACH_KB": "2048" }
-    },    {
+    },
+    {
       "name": "amd",
       "opt_in": true,
       "match": { "vendor": "amd" },
