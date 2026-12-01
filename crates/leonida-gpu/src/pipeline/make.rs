@@ -21,9 +21,9 @@
 //! its end (run textures-d2, the first after a new translation; Belobug
 //! 18e57db8 found the same).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -193,20 +193,299 @@ impl Pending {
     }
 
     fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
-        self.made.get_or_init(|| {
-            // A failed translation must complete this queue entry and wake its waiters:
-            // a panic left `made` empty for ever and the worker thread gone with it.
-            match catch_unwind(AssertUnwindSafe(build)) {
-                Ok(pipeline) => pipeline,
-                Err(_) => {
-                    tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
-                    None
+        // Not through `OnceLock::get_or_init`: a worker the driver's compiler
+        // crashed under stays inside the build for good ([`guard_start`]), and
+        // anyone else asking would wait for it for ever. Two threads seldom
+        // build one pipeline: [`now`] waits for a worker that is making it.
+        if self.made.get().is_none() {
+            let made = if is_bad_key(&self.key) {
+                SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    key = self.key,
+                    shaders = ?self.shaders,
+                    "not made: the driver's compiler crashed on it before"
+                );
+                None
+            } else {
+                // A failed translation must complete this queue entry and wake its waiters:
+                // a panic left `made` empty for ever and the worker thread gone with it.
+                match catch_unwind(AssertUnwindSafe(build)) {
+                    Ok(pipeline) => pipeline,
+                    Err(_) => {
+                        tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
+                        None
+                    }
                 }
+            };
+            let _ = self.made.set(made);
+        }
+        made_one();
+    }
+}
+
+/// Wakes the threads waiting for pipelines ([`DONE`]).
+fn made_one() {
+    let (lock, done) = &DONE;
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    done.notify_all();
+}
+
+/// Pipelines not made for being on the list of those the driver's compiler
+/// crashed on.
+static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
+
+/// The keys of the pipelines the driver's compiler crashed on, from
+/// `warm-bad.txt` beside the pipeline library: those of this driver and
+/// translator only ([`super::known::parse_bad_keys`]), so an update tries
+/// them again. Read on first use; `LEONIDA_WARM_BAD=0` leaves it unread.
+static BAD_KEYS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn bad_keys<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
+    let mut keys = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    let keys = keys.get_or_insert_with(|| {
+        if super::known::bad_list_disabled() {
+            return HashSet::new();
+        }
+        let listed = super::library::folder()
+            .and_then(|d| std::fs::read_to_string(d.join(super::known::WARM_BAD_FILE)).ok())
+            .unwrap_or_default();
+        if listed.is_empty() {
+            return HashSet::new();
+        }
+        super::known::parse_bad_keys(&listed, &super::known::fingerprint())
+    });
+    f(keys)
+}
+
+fn is_bad_key(key: &str) -> bool {
+    bad_keys(|keys| keys.contains(key))
+}
+
+/// Whether a crash of the driver's compiler on a worker is caught
+/// ([`guard_start`]). On by default; `LEONIDA_COMPILER_GUARD=0`: not, and
+/// such a crash ends the run with a crash report, as before.
+fn guard_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_COMPILER_GUARD").is_none_or(|v| v != "0"))
+}
+
+/// Worker threads the guard can tell apart, over the run (replacements
+/// included).
+const MAX_SLOTS: usize = 128;
+/// Per worker slot: the compiler crashed under it (set by the handler), and
+/// where.
+static CRASHED: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
+static FAULT_ADDR: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
+static FAULT_RIP: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
+static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
+/// The event the handler sets (a Win32 handle).
+static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
+/// What a slot's worker is making, and whether it takes passes over the
+/// screen alone.
+type ActiveJob = Option<(Arc<Pending>, bool)>;
+/// Per slot. Never locked by the handler.
+static ACTIVE_JOBS: Mutex<Vec<ActiveJob>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// This worker's slot (`usize::MAX`: not a worker).
+    static WORKER_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    /// Whether this thread is inside the driver's compile ([`compiling`]).
+    static COMPILING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A worker's build of `p`: known to the guard while it lasts.
+struct Job {
+    slot: usize,
+}
+
+impl Job {
+    fn begin(slot: usize, p: &Arc<Pending>, screens_only: bool) -> Job {
+        if slot < MAX_SLOTS && guard_on() {
+            let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            if jobs.len() < MAX_SLOTS {
+                jobs.resize(MAX_SLOTS, None);
             }
-        });
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
+            jobs[slot] = Some((p.clone(), screens_only));
+        }
+        Job { slot }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if self.slot < MAX_SLOTS && guard_on() {
+            let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(job) = jobs.get_mut(self.slot) {
+                *job = None;
+            }
+        }
+    }
+}
+
+/// Runs the driver's compile `create` on this thread; on a worker with the
+/// guard on, a crash inside it is caught ([`guard_start`]). Only the compile:
+/// a crash in our translation, or in a load from the pipeline library (which
+/// holds a lock), still ends the run with a crash report.
+pub(super) fn compiling<R>(create: impl FnOnce() -> R) -> R {
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            COMPILING.set(false);
+        }
+    }
+    let _off = (guard_on() && WORKER_SLOT.get() < MAX_SLOTS).then(|| {
+        COMPILING.set(true);
+        Off
+    });
+    create()
+}
+
+/// Installs the handler for the driver's compiler crashing on a worker and
+/// the thread that deals with what it left. AMD's compiler does on an RX
+/// 9070 XT, and not on the same pipelines in every run: a read of the first
+/// pages in `amdxc64.dll` (eikkapine/jaxe; not seen here, we have no AMD
+/// card). Without it one such pipeline ends the run.
+///
+/// The handler does the least there is: it notes where, sets the event and
+/// leaves the worker asleep for good, since the crash may have been under
+/// any of the driver's locks. No allocation, no lock, no file. The watcher
+/// puts the pipeline in `warm-bad.txt` with this driver's fingerprint (later
+/// runs leave it out until the driver or translator changes), says it is not
+/// made, gives the worker's place in the counts back and starts another.
+fn guard_start() {
+    use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if !guard_on() {
+        return;
+    }
+    ONCE.call_once(|| {
+        // SAFETY: an unnamed auto-reset event, no security attributes.
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if event.is_null() {
+            tracing::warn!("no event for the driver's compiler crashes: they are not caught");
+            return;
+        }
+        CRASH_EVENT.store(event as usize, Ordering::Release);
+        let spawned =
+            std::thread::Builder::new().name("leonida-pipeline-guard".into()).spawn(watch);
+        if let Err(e) = spawned {
+            tracing::warn!(
+                error = %e,
+                "no thread for the driver's compiler crashes: they are not caught"
+            );
+            return;
+        }
+        // SAFETY: a handler that lives as long as the process.
+        unsafe {
+            AddVectoredExceptionHandler(1, Some(compiler_crashed));
+        }
+        tracing::info!(
+            "a crash of the driver's compiler on a pipeline worker is caught \
+             (LEONIDA_COMPILER_GUARD=0: not)"
+        );
+    });
+}
+
+/// The handler: a worker inside the driver's compile touched one of the
+/// first 64 KiB of the address space. See [`guard_start`].
+unsafe extern "system" fn compiler_crashed(
+    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, HANDLE, NTSTATUS};
+    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH;
+    use windows_sys::Win32::System::Threading::{SetEvent, Sleep};
+    // SAFETY: the system passes the exception being dispatched.
+    let record = unsafe { &*(*info).ExceptionRecord };
+    if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+        || record.NumberParameters < 2
+        || record.ExceptionInformation[1] >= 0x10000
+    {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if !COMPILING.try_with(|c| c.get()).unwrap_or(false) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let slot = WORKER_SLOT.try_with(|s| s.get()).unwrap_or(usize::MAX);
+    if slot >= MAX_SLOTS {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let _ = COMPILING.try_with(|c| c.set(false));
+    FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the system passes the context of the faulting thread.
+    FAULT_RIP[slot].store(unsafe { (*(*info).ContextRecord).Rip }, Ordering::Relaxed);
+    CRASHED[slot].store(true, Ordering::Release);
+    let event = CRASH_EVENT.load(Ordering::Acquire);
+    if event != 0 {
+        // SAFETY: the event lives as long as the process.
+        unsafe { SetEvent(event as HANDLE) };
+    }
+    loop {
+        // SAFETY: a plain sleep.
+        unsafe { Sleep(u32::MAX - 1) };
+    }
+}
+
+/// The thread that deals with the workers the compiler crashed under.
+fn watch() {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+    let event = CRASH_EVENT.load(Ordering::Acquire);
+    loop {
+        // SAFETY: the event lives as long as the process.
+        unsafe { WaitForSingleObject(event as HANDLE, INFINITE) };
+        for slot in 0..MAX_SLOTS {
+            if CRASHED[slot].swap(false, Ordering::AcqRel) {
+                lost(slot);
+            }
+        }
+    }
+}
+
+/// The worker at `slot` is gone with the pipeline it was making: what the
+/// worker's loop would have done after it, and a worker in its place.
+fn lost(slot: usize) {
+    let job = {
+        let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.get_mut(slot).and_then(Option::take)
+    };
+    let Some((p, screens_only)) = job else { return };
+    tracing::error!(
+        key = p.key,
+        shaders = ?p.shaders,
+        rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
+        address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
+        "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced"
+    );
+    let known = bad_keys(|keys| !keys.insert(p.key.clone()));
+    if !known && let Some(dir) = super::library::folder() {
+        use std::io::Write;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(super::known::WARM_BAD_FILE));
+        if let Ok(mut f) = file {
+            let entry = super::known::format_bad_entry(
+                &p.key,
+                &super::known::fingerprint(),
+                "ended the driver's compiler in a run",
+            );
+            let _ = writeln!(f, "{entry}");
+        }
+    }
+    let _ = p.made.set(None);
+    if p.was_slow.load(Ordering::Relaxed) {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.slow_now = queue.slow_now.saturating_sub(1);
+        AVAILABLE.notify_all();
+    }
+    made_one();
+    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+        drained();
+    }
+    if !spawn_worker(screens_only) {
+        tracing::warn!("no worker in place of the one the driver's compiler crashed under");
     }
 }
 
@@ -393,7 +672,16 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     if p.left_out.is_some() {
         return false;
     }
-    p.make();
+    if p.queue_state.load(Ordering::Relaxed) == MAKING {
+        // (One the compiler crashed under is set by [`lost`].)
+        let (lock, done) = &DONE;
+        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while p.made.get().is_none() {
+            held = done.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+    } else {
+        p.make();
+    }
     p.made.get().is_some_and(|made| made.is_some())
 }
 
@@ -671,44 +959,62 @@ fn workers() -> bool {
         );
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        guard_start();
         for i in 0..workers + screens {
-            let screens_only = i >= workers;
-            let spawned = std::thread::Builder::new()
-                .name(format!("leonida-pipelines-{i}"))
-                .spawn(move || {
-                    // Below the title's own threads (loading, recording),
-                    // and the streaming one, which is below normal itself
-                    // (`LEONIDA_PIPELINE_LOWEST=0`: level with it, as before).
-                    let lowest = !screens_only && std::env::var_os("LEONIDA_PIPELINE_LOWEST").is_none_or(|v| v != "0");
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                        let _ = SetThreadPriority(GetCurrentThread(), priority);
-                    }
-                    loop {
-                        let p = next(screens_only);
-                        p.make();
-                        if p.was_slow.load(Ordering::Relaxed) {
-                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.slow_now -= 1;
-                            AVAILABLE.notify_all();
-                        }
-                        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                            drained();
-                        } else {
-                            super::library::save(false);
-                        }
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "no pipeline worker");
-            } else {
+            if spawn_worker(i >= workers) {
                 running = true;
             }
         }
         running
     })
+}
+
+/// Starts one worker: one for passes over the screen alone, or one of the
+/// others. Whether it started.
+fn spawn_worker(screens_only: bool) -> bool {
+    let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
+    let spawned = std::thread::Builder::new()
+        .name(format!("leonida-pipelines-{slot}"))
+        .spawn(move || {
+            WORKER_SLOT.set(slot);
+            // Below the title's own threads (loading, recording),
+            // and the streaming one, which is below normal itself
+            // (`LEONIDA_PIPELINE_LOWEST=0`: level with it, as before).
+            let lowest = !screens_only
+                && std::env::var_os("LEONIDA_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+            // SAFETY: a plain call on our own thread.
+            unsafe {
+                use windows::Win32::System::Threading::*;
+                let priority =
+                    if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                let _ = SetThreadPriority(GetCurrentThread(), priority);
+            }
+            loop {
+                let p = next(screens_only);
+                {
+                    // (If the compiler crashes in here this thread never
+                    // comes back: [`lost`] does what follows for it.)
+                    let _job = Job::begin(slot, &p, screens_only);
+                    p.make();
+                }
+                if p.was_slow.load(Ordering::Relaxed) {
+                    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    queue.slow_now -= 1;
+                    AVAILABLE.notify_all();
+                }
+                if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                    drained();
+                } else {
+                    super::library::save(false);
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "no pipeline worker");
+        false
+    } else {
+        true
+    }
 }
 
 /// The most pipelines waiting at once since the workers last ran out.
@@ -797,6 +1103,34 @@ mod tests {
 
         bad.make_with(|| panic!("the refused pipeline should stay complete"));
         assert!(matches!(bad.made.get(), Some(None)));
+    }
+
+    /// A pipeline the driver's compiler crashed on before is not compiled
+    /// again, and its queue entry is complete.
+    #[test]
+    fn a_pipeline_on_the_bad_list_is_not_compiled() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.key = "bad-pipeline-test".to_owned();
+        bad_keys(|keys| keys.insert(p.key.clone()));
+        let before = SKIPPED_BAD.load(Ordering::Relaxed);
+        p.make_with(|| panic!("a listed pipeline must not be built"));
+        assert!(matches!(p.made.get(), Some(None)));
+        assert!(SKIPPED_BAD.load(Ordering::Relaxed) > before);
+    }
+
+    /// Only a worker's compile is guarded: on any other thread a crash ends
+    /// the run with its report, as before.
+    #[test]
+    fn only_a_workers_compile_is_marked() {
+        assert!(!compiling(|| COMPILING.get()));
+        let on_worker = std::thread::spawn(|| {
+            WORKER_SLOT.set(MAX_SLOTS - 1);
+            let inside = compiling(|| COMPILING.get());
+            (inside, COMPILING.get())
+        })
+        .join()
+        .unwrap();
+        assert_eq!(on_worker, (guard_on(), false));
     }
 
     /// A pipeline left out on purpose (a ray-tracing resolve without the structure builder)

@@ -211,6 +211,62 @@ pub fn fingerprint() -> String {
     h.finalize().to_hex()[..16].to_owned()
 }
 
+/// The pipelines the driver's compiler crashed on, beside the library.
+pub const WARM_BAD_FILE: &str = "warm-bad.txt";
+
+/// Whether `warm-bad.txt` is left unread (`LEONIDA_WARM_BAD=0`).
+pub fn bad_list_disabled() -> bool {
+    std::env::var_os("LEONIDA_WARM_BAD").is_some_and(|v| v == "0")
+}
+
+fn is_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A `warm-bad.txt` line: the key first, then the [`fingerprint`] it
+/// crashed with, so that a new driver or translator tries it again.
+pub fn format_bad_entry(key: &str, fingerprint: &str, reason: &str) -> String {
+    if reason.is_empty() {
+        format!("{key} fp={fingerprint}")
+    } else {
+        format!("{key} fp={fingerprint} {reason}")
+    }
+}
+
+/// The keys in `warm-bad.txt` that hold for `fingerprint`. Blank lines and
+/// `#` comments are skipped; a line with `fp=<16 hex digits>` after its key
+/// holds for that fingerprint alone, a bare key (written by hand) for all.
+/// (Ported from eikkapine/jaxe, which reads `<fingerprint> <key>` lines too.)
+pub fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    for line in text.lines() {
+        let line = line.trim_start();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else { continue };
+        if let Some(second) = parts.next() {
+            if let Some(fp) = second.strip_prefix("fp=")
+                && is_hex(fp, 16)
+            {
+                if fp == fingerprint {
+                    keys.insert(first.to_owned());
+                }
+                continue;
+            }
+            if is_hex(first, 16) && is_hex(second, 32) {
+                if first == fingerprint {
+                    keys.insert(second.to_owned());
+                }
+                continue;
+            }
+        }
+        keys.insert(first.to_owned());
+    }
+    keys
+}
+
 /// The translations of earlier runs are in `dir` (the pipeline library is
 /// not used: what is made here is the driver's to keep).
 pub fn use_translations(dir: PathBuf) {
@@ -468,6 +524,26 @@ mod tests {
         assert_eq!(back.describe(), g.describe());
         assert!(GraphicsState::get(&bytes[..bytes.len() - 1]).is_none());
         assert!(GraphicsState::get(&bytes[..9]).is_none());
+    }
+
+    /// Made-up keys and fingerprints: none of a real run's.
+    #[test]
+    fn bad_keys_hold_for_their_own_fingerprint_only() {
+        let now = "0123456789abcdef";
+        let older = "fedcba9876543210";
+        let key = |n: u8| format!("{n:032x}");
+        let text = [
+            "# a comment".to_owned(),
+            String::new(),
+            format_bad_entry(&key(1), now, "ended the compiler in a run"),
+            format_bad_entry(&key(2), older, ""),
+            format!("{now} {}", key(3)),
+            format!("{older} {}", key(4)),
+            format!("{} added by hand", key(5)),
+        ]
+        .join("\n");
+        let keys = parse_bad_keys(&text, now);
+        assert_eq!(keys, [key(1), key(3), key(5)].into_iter().collect());
     }
 
     #[test]
